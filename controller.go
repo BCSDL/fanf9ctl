@@ -82,6 +82,7 @@ type Snapshot struct {
 	Settings   Settings     `json:"settings"`
 	LastSetHex string       `json:"lastSetHex"`
 	CPU        int          `json:"cpu"`
+	TempLabel  string       `json:"tempLabel,omitempty"`
 	Logs       []LogEntry   `json:"logs"`
 	Config     *Config      `json:"config"`
 }
@@ -101,10 +102,7 @@ type Controller struct {
 	lastSet  Frame
 	stopCh   chan struct{}
 
-	// 「自动」模式：按 CPU 占用率换档，连续两拍一致才切
-	loadHist    []int
-	autoPending int
-	autoCount   int
+	auto autoGear
 
 	// 上次保存的设置，用来避免重复写盘；restored 表示启动时恢复自文件
 	lastSaved Settings
@@ -176,6 +174,7 @@ func (c *Controller) Snapshot() Snapshot {
 		Status:    c.status,
 		LastError: c.lastErr,
 		CPU:       cpuLoad(),
+		TempLabel: c.auto.temp.label(),
 		Settings:  s,
 		Logs:      append([]LogEntry(nil), c.logs...),
 		Config:    c.cfg,
@@ -202,6 +201,7 @@ func (c *Controller) Connect(match string) error {
 	}
 	c.connecting = true
 	c.wantConnected = true
+	c.auto = autoGear{}
 	c.match = match
 	sim := c.sim
 	c.status = "正在连接…"
@@ -519,7 +519,7 @@ func (c *Controller) loop(lk link) {
 		defer reapply.Stop()
 		reapplyC = reapply.C
 	}
-	auto := time.NewTicker(2 * time.Second)
+	auto := time.NewTicker(autoInterval)
 	defer auto.Stop()
 	_ = cpuLoad() // 打一拍底，之后才有差值
 	done := c.doneCh()
@@ -548,8 +548,10 @@ func (c *Controller) currentSetFrame() Frame {
 	return c.lastSet
 }
 
-// autoSamples 是自动模式求均值的拍数。
-const autoSamples = 3
+const (
+	autoSamples  = 3 // 自动模式求均值的拍数
+	autoInterval = 2 * time.Second
+)
 
 // 上行/下行阈值（回差），避免负载在边界上抖动时档位来回跳。
 var (
@@ -559,7 +561,7 @@ var (
 
 // stepGear 根据平滑后的负载决定下一个档位（一次只走一档）。
 //
-// 官方 AI 用的是 CPU 温度，我们拿不到温度（要内核驱动），用占用率近似。
+// 未开启温控或读不到 CPU 温度时，按 CPU 占用率近似。
 func stepGear(cur, pct int) int {
 	if cur < 3 && pct >= gearUp[cur] {
 		return cur + 1
@@ -570,53 +572,74 @@ func stepGear(cur, pct int) int {
 	return cur
 }
 
+// autoGear 只记录当前连接、本次自动模式的样本。
+type autoGear struct {
+	history      []int
+	pendingDelta int
+	temp         thermalReading
+	policy       thermalPolicy
+}
+
+func (a *autoGear) next(cur, pct int, r thermalReading, now time.Time) int {
+	// 数据源发生切换时丢弃上一个策略的均值和待确认档位。
+	if (r.CPU > 0) != (a.temp.CPU > 0) {
+		*a = autoGear{}
+	}
+	a.temp = r
+	if r.CPU > 0 {
+		return a.policy.next(cur, r, now)
+	}
+	a.history = append(a.history, pct)
+	if len(a.history) > autoSamples {
+		a.history = a.history[len(a.history)-autoSamples:]
+	}
+	sum := 0
+	for _, v := range a.history {
+		sum += v
+	}
+	want := stepGear(cur, sum/len(a.history))
+	// 占用率模式仍需连续两拍同向才切档。
+	if delta := want - cur; delta == 0 || delta != a.pendingDelta {
+		a.pendingDelta = delta
+		return cur
+	}
+	a.pendingDelta = 0
+	return want
+}
+
 // autoStep 是「自动」模式的一拍：看负载、必要时换档并下发。
-// 节奏照官方 App —— 它大约每 1–2 秒发一帧不同的档位。
 func (c *Controller) autoStep(lk link) {
 	c.mu.Lock()
-	enabled := c.settings.FanAI
-	cur := c.settings.Speed
-	c.mu.Unlock()
-	if !enabled {
+	if c.lk != lk || !c.settings.FanAI {
+		c.mu.Unlock()
 		return
 	}
-
-	// 负载抖动大，取最近几拍的均值
+	var r thermalReading
+	if c.cfg.UseAfterburner && !c.sim {
+		c.mu.Unlock()
+		r.CPU, r.GPU = afterburnerTemperatures()
+		c.mu.Lock()
+		if c.lk != lk || !c.settings.FanAI {
+			c.mu.Unlock()
+			return
+		}
+	}
 	pct := cpuLoad()
-	c.loadHist = append(c.loadHist, pct)
-	if len(c.loadHist) > autoSamples {
-		c.loadHist = c.loadHist[len(c.loadHist)-autoSamples:]
-	}
-	avg := 0
-	for _, v := range c.loadHist {
-		avg += v
-	}
-	avg /= len(c.loadHist)
-	want := stepGear(cur, avg)
-
-	c.mu.Lock()
-	if want == cur {
-		c.autoPending, c.autoCount = want, 0
+	want := c.auto.next(c.settings.Speed, pct, r, time.Now())
+	if want == c.settings.Speed {
 		c.mu.Unlock()
 		return
 	}
-	// 连续两拍都是同一个新档位才切，避免负载抖动时来回跳
-	if want == c.autoPending {
-		c.autoCount++
-	} else {
-		c.autoPending, c.autoCount = want, 1
+	source := r.label()
+	if source == "" {
+		source = fmt.Sprintf("负载 %d%%（%d 拍均值）", pct, len(c.auto.history))
 	}
-	if c.autoCount < 2 {
-		c.mu.Unlock()
-		return
-	}
-	c.autoPending, c.autoCount = want, 0
 	c.settings.Speed = want
 	f := c.buildFrame(c.settings)
 	c.lastSet = f
 	c.mu.Unlock()
 
-	_ = c.send(lk, f, fmt.Sprintf("自动 负载 %d%%（%d 拍均值）→ 档位 %d", pct, len(c.loadHist), want))
+	_ = c.send(lk, f, fmt.Sprintf("自动 %s → 档位 %d", source, want))
 }
 
 // Apply 下发当前设置。
@@ -631,6 +654,9 @@ func (c *Controller) Apply(p Settings) error {
 	f := c.buildFrame(p)
 
 	c.mu.Lock()
+	if c.settings.FanAI != p.FanAI || c.settings.Speed != p.Speed {
+		c.auto = autoGear{}
+	}
 	c.settings = p
 	c.lastSet = f
 	c.restored = true

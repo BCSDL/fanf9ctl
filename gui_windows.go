@@ -627,7 +627,10 @@ func (g *guiApp) paintAll(hdc uintptr, w, h int32) {
 			if idx < 0 || idx >= len(speeds) {
 				idx = 0
 			}
-			info = fmt.Sprintf("自动 · %s · CPU %d%%", speeds[idx], g.cpu)
+			if snap.TempLabel != "" && snap.Connected {
+				info = snap.TempLabel
+			}
+			info = fmt.Sprintf("自动 · %s · %s", speeds[idx], info)
 		}
 		g.text(hdc, info, winRect{c1.Left + g.s(140), c1.Top + g.s(8), c1.Right - g.s(16), c1.Top + g.s(32)},
 			g.fSmall, colMuted, dtRight|dtSingleLine)
