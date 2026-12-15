@@ -92,6 +92,7 @@ type Controller struct {
 	cfg *Config
 	sim bool
 
+	setMu    sync.Mutex // 串行下发自动档、手动配置和周期重发，蓝牙写入时不持有 mu
 	mu       sync.Mutex
 	lk       link
 	status   string
@@ -102,7 +103,9 @@ type Controller struct {
 	lastSet  Frame
 	stopCh   chan struct{}
 
-	auto autoGear
+	auto      autoGear
+	curve     FanCurve
+	curvePath string
 
 	// 上次保存的设置，用来避免重复写盘；restored 表示启动时恢复自文件
 	lastSaved Settings
@@ -120,10 +123,9 @@ type Controller struct {
 	sendFails     int  // 连续写失败次数，够了就判定链路已断
 }
 
-// NewController 创建控制器。
 // NewController 创建控制器。initial 是上次保存的设置（没有就传 defaultSettings）。
 // restored 为 true 表示这是用户上次的选择，连上后要主动下发、而不是按设备现状覆盖。
-func NewController(cfg *Config, sim bool, initial Settings, restored bool) *Controller {
+func NewController(cfg *Config, sim bool, initial Settings, restored bool, configDir ...string) *Controller {
 	c := &Controller{
 		cfg:           cfg,
 		sim:           sim,
@@ -134,6 +136,11 @@ func NewController(cfg *Config, sim bool, initial Settings, restored bool) *Cont
 		status:        "未连接",
 		wantConnected: true,
 	}
+	dir := exeDir()
+	if len(configDir) > 0 && configDir[0] != "" {
+		dir = configDir[0]
+	}
+	c.initFanCurve(dir, cfg != nil && cfg.UseAfterburner)
 	go c.retryLoop()
 	return c
 }
@@ -530,9 +537,11 @@ func (c *Controller) loop(lk link) {
 		case <-poll.C:
 			_ = c.send(lk, StatusPoll(), "状态轮询 1a/06")
 		case <-reapplyC:
+			c.setMu.Lock()
 			if f := c.currentSetFrame(); f[0] != 0 {
 				_ = c.send(lk, f, "周期重发设置 06/0f")
 			}
+			c.setMu.Unlock()
 		case <-auto.C:
 			c.autoStep(lk)
 		}
@@ -561,7 +570,7 @@ var (
 
 // stepGear 根据平滑后的负载决定下一个档位（一次只走一档）。
 //
-// 未开启温控或读不到 CPU 温度时，按 CPU 占用率近似。
+// 未开启温控或没有可用温度时，按 CPU 占用率近似。
 func stepGear(cur, pct int) int {
 	if cur < 3 && pct >= gearUp[cur] {
 		return cur + 1
@@ -581,13 +590,25 @@ type autoGear struct {
 }
 
 func (a *autoGear) next(cur, pct int, r thermalReading, now time.Time) int {
+	v := DefaultFanCurve()
+	v.Enabled = true
+	return a.nextWithCurve(cur, pct, r, now, v)
+}
+
+func (a *autoGear) nextWithCurve(cur, pct int, r thermalReading, now time.Time, curve FanCurve) int {
+	if !curve.Enabled {
+		r = thermalReading{}
+	}
 	// 数据源发生切换时丢弃上一个策略的均值和待确认档位。
-	if (r.CPU > 0) != (a.temp.CPU > 0) {
+	haveTemp := r.CPU > 0 || r.GPU > 0
+	hadTemp := a.temp.CPU > 0 || a.temp.GPU > 0
+	if haveTemp != hadTemp {
 		*a = autoGear{}
 	}
 	a.temp = r
-	if r.CPU > 0 {
-		return a.policy.next(cur, r, now)
+	// 只有 GPU 温度时，CPU 使用负载兜底，GPU 高温保护仍有效。
+	if haveTemp {
+		return a.policy.nextCurve(cur, r.CPU, r.GPU, pct, now, curve)
 	}
 	a.history = append(a.history, pct)
 	if len(a.history) > autoSamples {
@@ -607,45 +628,72 @@ func (a *autoGear) next(cur, pct int, r thermalReading, now time.Time) int {
 	return want
 }
 
-// autoStep 是「自动」模式的一拍：看负载、必要时换档并下发。
+// autoStep 在「自动」模式下采样，必要时换档并下发。
 func (c *Controller) autoStep(lk link) {
 	c.mu.Lock()
 	if c.lk != lk || !c.settings.FanAI {
 		c.mu.Unlock()
 		return
 	}
+	useTemperature := c.curve.Enabled && !c.sim
+	c.mu.Unlock()
 	var r thermalReading
-	if c.cfg.UseAfterburner && !c.sim {
-		c.mu.Unlock()
+	if useTemperature {
 		r.CPU, r.GPU = afterburnerTemperatures()
-		c.mu.Lock()
-		if c.lk != lk || !c.settings.FanAI {
-			c.mu.Unlock()
-			return
-		}
+	}
+	c.applyReading(lk, r)
+}
+
+func (c *Controller) applyReading(lk link, r thermalReading) {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
+	c.mu.Lock()
+	if c.lk != lk || !c.settings.FanAI {
+		c.mu.Unlock()
+		return
+	}
+	if !c.curve.Enabled {
+		r = thermalReading{}
 	}
 	pct := cpuLoad()
-	want := c.auto.next(c.settings.Speed, pct, r, time.Now())
+	want := c.auto.nextWithCurve(c.settings.Speed, pct, r, time.Now(), c.curve)
 	if want == c.settings.Speed {
 		c.mu.Unlock()
 		return
 	}
 	source := r.label()
-	if source == "" {
+	if r.CPU == 0 && r.GPU > 0 {
+		source = fmt.Sprintf("CPU %d%%  GPU %d°C", pct, r.GPU)
+	} else if source == "" {
 		source = fmt.Sprintf("负载 %d%%（%d 拍均值）", pct, len(c.auto.history))
 	}
-	c.settings.Speed = want
-	f := c.buildFrame(c.settings)
-	c.lastSet = f
+	pending := c.settings
+	pending.Speed = want
+	f := c.buildFrame(pending)
 	c.mu.Unlock()
 
-	_ = c.send(lk, f, fmt.Sprintf("自动 %s → 档位 %d", source, want))
+	// 写失败时保留上次成功的档位。即使关闭了周期重发，高温仍能在下一拍重试。
+	if err := c.send(lk, f, fmt.Sprintf("自动 %s → 档位 %d", source, want)); err != nil {
+		return
+	}
+	c.mu.Lock()
+	if c.lk == lk {
+		c.settings.Speed = want
+		c.lastSet = f
+		c.lastErr = ""
+	}
+	c.mu.Unlock()
 }
 
 // Apply 下发当前设置。
 func (c *Controller) Apply(p Settings) error {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
 	c.mu.Lock()
 	lk := c.lk
+	if c.settings.FanAI && p.FanAI {
+		p.Speed = c.settings.Speed
+	}
 	c.mu.Unlock()
 	if lk == nil {
 		return fmt.Errorf("未连接设备")

@@ -95,13 +95,17 @@ func main() {
 
 	startCPUMonitor()
 
-	stateFile := filepath.Join(exeDir(), "state.json")
+	dir := filepath.Dir(cfgFile)
+	stateFile := filepath.Join(dir, "state.json")
+	if *sim {
+		stateFile = filepath.Join(dir, "simulation.json")
+	}
 	initial, restored := LoadSettings(stateFile)
 	if restored {
 		log.Printf("恢复上次设置: 自动=%v 档位=%d 灯效=%d 亮度=%d",
 			initial.FanAI, initial.Speed, initial.LightMode, initial.Brightness)
 	}
-	ctl := NewController(cfg, *sim, initial, restored)
+	ctl := NewController(cfg, *sim, initial, restored, dir)
 	ctl.SetStatePath(stateFile)
 
 	// 自动连接（失败不退出，界面上可手动重试）
