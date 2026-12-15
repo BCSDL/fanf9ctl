@@ -28,10 +28,11 @@ func TestLowNoiseNoHunting(t *testing.T) {
 }
 
 func TestThermalEmergency(t *testing.T) {
-	for _, r := range []thermalReading{{CPU: 91, GPU: 40}, {GPU: 83, CPU: 52}} {
+	start := time.Unix(1000, 0)
+	for _, r := range []thermalReading{{CPU: 90, GPU: 40}, {GPU: 82, CPU: 52}} {
 		var p thermalPolicy
-		if p.next(0, r, time.Unix(1000, 0)) != 3 {
-			t.Errorf("not boosting for %+v", r)
+		if p.next(0, r, start) != 0 || p.next(0, r, start.Add(2*time.Second)) != 3 {
+			t.Errorf("unexpected emergency timing for %+v", r)
 		}
 	}
 }
@@ -118,12 +119,13 @@ func TestAutoSourceChange(t *testing.T) {
 		{0, 0, 100, 2},
 		{0, 0, 100, 2},
 		{52, 45, 100, 2}, // 有温度时不再使用旧的升档请求
-		{0, 45, 100, 2},  // CPU 温度缺失后重新累计负载样本
-		{0, 45, 100, 3},
+		{0, 0, 100, 2},   // 温度均缺失后重新累计负载样本
+		{0, 0, 100, 3},
 		{53, 45, 100, 3},
 		{0, 0, 0, 3}, // 读取中断后不沿用以前的负载均值
 		{0, 0, 0, 2},
-		{92, 41, 0, 3}, // 数据恢复后立即响应高温
+		{92, 41, 0, 2}, // 数据恢复后，紧急升档从第一帧开始计时
+		{92, 41, 0, 3},
 	} {
 		gear = a.next(gear, sample.load, thermalReading{sample.cpu, sample.gpu}, start.Add(time.Duration(i)*autoInterval))
 		if gear != sample.want {
@@ -139,5 +141,35 @@ func TestThermalPause(t *testing.T) {
 		if gear := p.next(0, thermalReading{CPU: 80}, start.Add(time.Duration(sec)*time.Second)); gear != 0 {
 			t.Fatalf("stale readings after pause: gear=%d", gear)
 		}
+	}
+}
+
+func TestFanCurveHotSwap(t *testing.T) {
+	dir := t.TempDir()
+	c := &Controller{}
+	c.initFanCurve(dir, true)
+	v := c.GetFanCurve()
+	if !v.Enabled {
+		t.Fatal("existing useAfterburner setting not honored")
+	}
+	start := time.Unix(5000, 0)
+	r := thermalReading{GPU: 85}
+	if gear := c.auto.nextWithCurve(1, 50, r, start, v); gear != 3 {
+		t.Fatal("GPU-only hard protection unavailable")
+	}
+	v.Enabled = false
+	if err := c.SetFanCurve(v); err != nil {
+		t.Fatal(err)
+	}
+	if c.auto.temp != (thermalReading{}) || !c.auto.policy.last.IsZero() {
+		t.Fatal("stale sensor data after disabling temperature control")
+	}
+	c.initFanCurve(dir, true)
+	v = c.GetFanCurve()
+	if v.Enabled {
+		t.Fatal("saved disabled flag must override useAfterburner")
+	}
+	if gear := c.auto.nextWithCurve(1, 50, r, start.Add(2*time.Second), v); gear != 1 {
+		t.Fatal("disabled curve overrode existing CPU load policy")
 	}
 }
