@@ -144,7 +144,8 @@ func (g *guiApp) paintAll(dc uintptr, w, h int32) {
 	if snap.LastError != "" {
 		status, color = "连接异常", dangerText
 	}
-	p.label("●  "+status, 671, 12, 832, 54, g.fBody, color, dtRight)
+	p.drawAutostart()
+	p.label("●  "+status, 737, 12, 832, 54, g.fBody, color, dtRight)
 	conn := "连接"
 	if snap.Connected {
 		conn = "断开"
