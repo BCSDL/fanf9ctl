@@ -65,6 +65,7 @@ const (
 	idMenuOpen      = 1001
 	idMenuExit      = 1002
 	idMenuAuto      = 1003
+	mfGrayed        = 0x0001
 	mfSeparator     = 0x0800
 	mfChecked       = 0x0008
 	mfString        = 0x00000000
@@ -191,6 +192,7 @@ type hotRegion struct {
 }
 
 type guiApp struct {
+	standalone bool // simulations and explicit device/config sessions
 	ctl        *Controller
 	device     string
 	hwnd       uintptr
@@ -222,6 +224,8 @@ type guiApp struct {
 	fTab, fRead                                 uintptr
 	hits                                        []hotRegion
 	hoverID                                     string
+	startOnLogin                                bool
+	startErr                                    error
 	dragging                                    bool
 	bright                                      int // 0 = 用设备里的值，1..9 = 拖动中的预览
 
@@ -233,18 +237,23 @@ type guiApp struct {
 }
 
 // runGUI 建窗口并跑消息循环，直到窗口关闭。
-func runGUI(ctl *Controller, device string, startHidden bool) {
+func runGUI(ctl *Controller, device string, startHidden, standalone bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	pSetProcessDPIAware.Call()
 
-	g := &guiApp{ctl: ctl, device: device, scale: 1}
+	g := &guiApp{ctl: ctl, device: device, scale: 1, standalone: standalone}
+	g.refreshAutostart()
 	g.hinst, _, _ = pGetModuleHandleW.Call(0)
 	g.cursor, _, _ = pLoadCursorW.Call(0, idcArrow)
 	g.wndProcPtr = syscall.NewCallback(g.wndProc)
 
-	className, _ := syscall.UTF16PtrFromString("FanF9CtlNativeUI")
+	class := controllerWindowClass
+	if standalone {
+		class += "Standalone"
+	}
+	className, _ := syscall.UTF16PtrFromString(class)
 	g.hIconBig = loadIcon(32)
 	g.hIconSmall = loadIcon(16)
 	wc := wndClassEx{
@@ -412,6 +421,10 @@ func (g *guiApp) text(hdc uintptr, s string, r winRect, font uintptr, color uint
 
 func (g *guiApp) wndProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 	switch msg {
+	case 0x0006: // WM_ACTIVATE
+		if wparam&0xffff != 0 {
+			g.refreshAutostart()
+		}
 	case wmEraseBkgnd:
 		return 1
 	case wmPaint:
@@ -567,6 +580,10 @@ func (g *guiApp) onMove(x, y int32) {
 
 func (g *guiApp) onDown(x, y int32) {
 	id := g.hitAt(x, y)
+	if id == "autostart" {
+		g.toggleAutostart()
+		return
+	}
 	if g.editorClick(id) {
 		pInvalidateRect.Call(g.hwnd, 0, 0)
 		return
@@ -744,13 +761,17 @@ func (g *guiApp) showMenu() {
 	}
 	defer pDestroyMenu.Call(hmenu)
 	open, _ := syscall.UTF16PtrFromString("打开")
-	auto, _ := syscall.UTF16PtrFromString("开机启动")
+	auto, _ := syscall.UTF16PtrFromString("开机自启")
 	exit, _ := syscall.UTF16PtrFromString("退出")
 	pAppendMenuW.Call(hmenu, mfString, idMenuOpen, uintptr(unsafe.Pointer(open)))
 	pAppendMenuW.Call(hmenu, mfSeparator, 0, 0)
+	g.refreshAutostart()
 	autoFlags := uintptr(mfString)
-	if autostartEnabled() {
+	if g.startOnLogin {
 		autoFlags |= mfChecked
+	}
+	if g.standalone {
+		autoFlags |= mfGrayed
 	}
 	pAppendMenuW.Call(hmenu, autoFlags, idMenuAuto, uintptr(unsafe.Pointer(auto)))
 	pAppendMenuW.Call(hmenu, mfSeparator, 0, 0)
@@ -768,14 +789,7 @@ func (g *guiApp) showMenu() {
 	case idMenuOpen:
 		g.showFromTray()
 	case idMenuAuto:
-		on := !autostartEnabled()
-		if err := setAutostart(on); err != nil {
-			msg := "设置开机启动失败：" + err.Error() + "\n\n（需要普通权限；如果程序放在受保护目录，可能被拦）"
-			uiLog("开机启动设置失败: %v", err)
-			showFatal(msg)
-		} else {
-			uiLog("开机启动 -> %v", on)
-		}
+		g.toggleAutostart()
 	case idMenuExit:
 		g.removeTray()
 		pDestroyWindow.Call(g.hwnd)

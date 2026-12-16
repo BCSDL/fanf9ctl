@@ -75,6 +75,12 @@ func main() {
 		return
 	}
 
+	// Only the default controller can be launched by the login entry.
+	// Explicit device/config sessions remain independent.
+	standalone := *sim || *cfgPath != "" || *device != ""
+	if !standalone && alreadyRunning(*trayOnly) {
+		return
+	}
 	cfgFile := *cfgPath
 	if cfgFile == "" {
 		cfgFile = filepath.Join(exeDir(), "config.json")
@@ -117,7 +123,7 @@ func main() {
 	}()
 
 	// 编译成 GUI 子系统，双击不会有黑框；-debug 时上面已经挂好控制台
-	runGUI(ctl, *device, *trayOnly)
+	runGUI(ctl, *device, *trayOnly, standalone)
 	os.Exit(0)
 }
 
