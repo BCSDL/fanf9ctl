@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -103,6 +104,12 @@ type Controller struct {
 	lastSet  Frame
 	stopCh   chan struct{}
 
+	waiter                 *configWaiter
+	baseFrame              Frame // 最近一次已核实的设备配置，独立于允许重发的 lastSet
+	pendingSet             Frame
+	lastWrite, followUntil time.Time
+	configFails            int
+
 	auto      autoGear
 	curve     FanCurve
 	curvePath string
@@ -121,6 +128,7 @@ type Controller struct {
 	match         string
 	quiet         bool // 自动重试期间不刷日志
 	sendFails     int  // 连续写失败次数，够了就判定链路已断
+	setFails      int  // 档位写入单独计数，成功读档不能掩盖连续的设置失败
 }
 
 // NewController 创建控制器。initial 是上次保存的设置（没有就传 defaultSettings）。
@@ -220,16 +228,7 @@ func (c *Controller) Connect(match string) error {
 	}()
 
 	if sim {
-		lk := newSimLink()
-		c.mu.Lock()
-		c.lk = lk
-		c.status = "已连接（模拟设备）"
-		c.lastErr = ""
-		c.addLog("SYS", "sim", "模拟链路已建立")
-		c.mu.Unlock()
-		go c.readLoop(lk)
-		go c.loop(lk)
-		return nil
+		return c.startSession(newSimLink(), "已连接（模拟设备）")
 	}
 
 	devs, err := ListDevices()
@@ -274,14 +273,18 @@ func (c *Controller) Connect(match string) error {
 	// 只开总接口的话，枚举能成但读写全是 ERROR_INVALID_FUNCTION。
 	paths, perr := ServicePaths(picked.Address, picked.Path)
 	if perr != nil || len(paths) == 0 {
+		c.mu.Lock()
 		c.addLog("ERR", "", "枚举服务节点失败，退回总接口: "+errString(perr))
+		c.mu.Unlock()
 		paths = []string{picked.Path}
 	}
 
 	var conn *BLEConn
 	var lastErr error
 	for _, path := range paths {
+		c.mu.Lock()
 		c.addLog("SYS", picked.Name, "打开 "+path)
+		c.mu.Unlock()
 		opened, err := Open(path, c.cfg.WriteCharUUID, c.cfg.NotifyCharUUID, c.cfg.WriteWithoutResponse)
 		if err == nil {
 			if opened.Address == "" {
@@ -291,7 +294,9 @@ func (c *Controller) Connect(match string) error {
 			break
 		}
 		lastErr = err
+		c.mu.Lock()
 		c.addLog("ERR", "", "该接口不可用: "+err.Error())
+		c.mu.Unlock()
 	}
 	if conn == nil {
 		if lastErr == nil {
@@ -301,41 +306,72 @@ func (c *Controller) Connect(match string) error {
 		return lastErr
 	}
 
+	return c.startSession(conn, "已连接")
+}
+
+// 先读设备建立基线。只有首次连接可恢复磁盘设置，重连时尊重断开期间的实体换档。
+func (c *Controller) startSession(lk link, status string) error {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
 	c.mu.Lock()
-	c.lk = conn
-	c.status = "已连接"
-	c.lastErr = "" // 连上了就把之前的失败提示清掉
-	c.sendFails = 0
-	c.addLog("SYS", conn.Address, fmt.Sprintf("写=%s 通知=%s", conn.WriteUUID(), conn.NotifyUUID()))
-	c.mu.Unlock()
-
-	go c.readLoop(conn)
-	go c.loop(conn)
-
-	// 握手 + 读一次灯光配置
-	c.send(conn, InfoQuery(), "握手 03/22")
-	time.Sleep(150 * time.Millisecond)
-	c.send(conn, LightRead(), "读取灯光配置 05/0f")
-	time.Sleep(150 * time.Millisecond)
-
-	// 有本地保存的设置就按它下发（同时把设备里可能残留的 data[0]=1 清掉）；
-	// 没有就把刚读回来的现状原样发一帧，同样清残留。
-	time.Sleep(250 * time.Millisecond)
-	c.mu.Lock()
-	cur := c.settings
-	restored := c.restored
-	c.mu.Unlock()
-	label := "按本地设置下发 06/0f"
-	if !restored {
-		label = "回写现状 06/0f"
+	if !c.wantConnected {
+		c.mu.Unlock()
+		_ = lk.Close()
+		return errLinkClosed
 	}
-	if f := c.buildFrame(cur); true {
-		if err := c.send(conn, f, label); err == nil {
+	done := make(chan struct{})
+	c.lk, c.stopCh, c.status = lk, done, status
+	c.lastErr, c.sendFails, c.configFails = "", 0, 0
+	c.setFails = 0
+	c.lastSet = Frame{}
+	saved, restore := c.settings, c.restored && c.baseFrame[0] == 0
+	c.addLog("SYS", "", status)
+	c.mu.Unlock()
+	go c.readLoop(lk, done)
+	if err := c.send(lk, InfoQuery(), "握手 03/22"); err != nil {
+		c.dropLink(lk, err.Error())
+		return err
+	}
+	select {
+	case <-done:
+		return errLinkClosed
+	case <-time.After(150 * time.Millisecond):
+	}
+	if !c.syncDeviceLocked(lk) {
+		err := fmt.Errorf("无法确认设备初始档位")
+		c.dropLink(lk, err.Error())
+		return err
+	}
+	c.mu.Lock()
+	base := c.baseFrame
+	if !restore {
+		saved = c.settings
+	}
+	// 自动模式不恢复历史档位，等温控或负载策略给出新目标。
+	if saved.FanAI {
+		saved.Speed = c.settings.Speed
+	}
+	c.mu.Unlock()
+	if (restore || base[5+offFanMode] != c.cfg.FanModeFixed) && c.syncDeviceLocked(lk) {
+		c.mu.Lock()
+		unchanged := c.lk == lk && c.baseFrame == base && c.settings.FanAI == saved.FanAI
+		c.mu.Unlock()
+		if unchanged {
+			frame := c.buildFrame(saved)
+			if frame != base {
+				if err := c.writeConfig(lk, frame, "恢复设置 06/0f"); err != nil {
+					c.dropLink(lk, err.Error())
+					return err
+				}
+			}
 			c.mu.Lock()
-			c.lastSet = f
+			if c.lk == lk {
+				c.settings = saved
+			}
 			c.mu.Unlock()
 		}
 	}
+	go c.loop(lk, done)
 	return nil
 }
 
@@ -374,10 +410,24 @@ func (c *Controller) Disconnect() {
 
 // send 发一帧并记录日志。
 func (c *Controller) send(lk link, f Frame, note string) error {
+	c.mu.Lock()
+	current := c.lk == lk && lk != nil
+	c.mu.Unlock()
+	if !current {
+		return errLinkClosed
+	}
 	if err := lk.Write(f[:]); err != nil {
 		c.mu.Lock()
+		if c.lk != lk {
+			c.mu.Unlock()
+			return errLinkClosed
+		}
 		c.sendFails++
 		fails := c.sendFails
+		if f[1] == cmdSet {
+			c.setFails++
+			fails = max(fails, c.setFails)
+		}
 		c.lastErr = err.Error()
 		c.addLog("ERR", f.Hex(), note+" 失败: "+err.Error())
 		c.mu.Unlock()
@@ -388,8 +438,17 @@ func (c *Controller) send(lk link, f Frame, note string) error {
 		return err
 	}
 	c.mu.Lock()
+	if c.lk != lk {
+		c.mu.Unlock()
+		return errLinkClosed
+	}
 	c.sendFails = 0
-	c.addLog("TX", f.Hex(), note)
+	if f[1] == cmdSet {
+		c.setFails = 0
+	}
+	if f[1] != cmdRead {
+		c.addLog("TX", f.Hex(), note)
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -441,67 +500,34 @@ func (c *Controller) retryLoop() {
 	}
 }
 
-// readLoop 消费通知。
-func (c *Controller) readLoop(lk link) {
-	done := c.doneCh()
+// 每个连接只有一个通知消费者。旧会话不能向新会话投递配置回包。
+func (c *Controller) readLoop(lk link, done <-chan struct{}) {
 	for {
 		select {
 		case b, ok := <-lk.Notifications():
 			if !ok {
+				c.dropLink(lk, "通知通道已关闭")
 				return
 			}
-			c.handleNotify(b)
+			c.mu.Lock()
+			if c.lk != lk || c.stopCh != done {
+				c.mu.Unlock()
+				return
+			}
+			// 高频读档不挤掉用户操作日志。
+			if c.waiter == nil || !c.waiter.accept(b) {
+				if st, ok := ParseStatus(b); ok && st.Valid {
+					c.rpm = st.RPM
+					c.addLog("RX", hexSpaced(b), fmt.Sprintf("状态 rpm=%d", st.RPM))
+				} else {
+					c.addLog("RX", hexSpaced(b), "通知")
+				}
+			}
+			c.mu.Unlock()
 		case <-done:
 			return
 		}
 	}
-}
-
-// doneCh 返回当前会话的停止信号。
-func (c *Controller) doneCh() <-chan struct{} {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stopCh == nil {
-		c.stopCh = make(chan struct{})
-	}
-	return c.stopCh
-}
-
-func (c *Controller) handleNotify(b []byte) {
-	note := "通知"
-	if st, ok := ParseStatus(b); ok {
-		c.mu.Lock()
-		c.rpm = st.RPM
-		c.addLog("RX", hexSpaced(b), fmt.Sprintf("状态 rpm=%d", st.RPM))
-		c.mu.Unlock()
-		return
-	}
-	// 05/0f 的回复：设备当前配置。
-	// 只有"没有本地保存的设置"时才拿它来初始化界面；否则本地设置优先，
-	// 免得重启后被设备里残留的旧字节（比如 data[0]=1 的锁档状态）带跑。
-	if lc, ok := ParseLightConfig(b); ok {
-		c.mu.Lock()
-		if !c.restored {
-			if i := indexOf(c.cfg.LightModes, lc.LightMode); i >= 0 {
-				c.settings.LightMode = i
-			}
-			if i := indexOf(c.cfg.Speeds, lc.Speed); i >= 0 {
-				c.settings.Speed = i
-			}
-			if lc.Brightness <= 9 {
-				c.settings.Brightness = int(lc.Brightness)
-			}
-		}
-		if lc.FanMode != c.cfg.FanModeFixed {
-			c.addLog("SYS", hexSpaced(b), fmt.Sprintf("设备 data[0]=%d（锁档状态），已按固定档位回写", lc.FanMode))
-		}
-		c.addLog("RX", hexSpaced(b), fmt.Sprintf("当前配置 灯效=%d 亮度=%d 档位=%d", lc.LightMode, lc.Brightness, lc.Speed))
-		c.mu.Unlock()
-		return
-	}
-	c.mu.Lock()
-	c.addLog("RX", hexSpaced(b), note)
-	c.mu.Unlock()
 }
 
 // indexOf 返回 v 在 xs 里的下标，找不到返回 -1。
@@ -515,7 +541,7 @@ func indexOf(xs []int, v byte) int {
 }
 
 // loop 负责轮询与周期重发。
-func (c *Controller) loop(lk link) {
+func (c *Controller) loop(lk link, done <-chan struct{}) {
 	poll := time.NewTicker(time.Duration(c.cfg.PollMS) * time.Millisecond)
 	defer poll.Stop()
 
@@ -526,35 +552,32 @@ func (c *Controller) loop(lk link) {
 		defer reapply.Stop()
 		reapplyC = reapply.C
 	}
-	auto := time.NewTicker(autoInterval)
-	defer auto.Stop()
-	_ = cpuLoad() // 打一拍底，之后才有差值
-	done := c.doneCh()
+	nextAuto := time.Now().Add(autoInterval)
+	keys := time.NewTicker(f9ButtonPoll)
+	defer keys.Stop()
+	_ = cpuLoad()
 	for {
 		select {
 		case <-done:
 			return
 		case <-poll.C:
-			_ = c.send(lk, StatusPoll(), "状态轮询 1a/06")
-		case <-reapplyC:
 			c.setMu.Lock()
-			if f := c.currentSetFrame(); f[0] != 0 {
-				_ = c.send(lk, f, "周期重发设置 06/0f")
-			}
+			_ = c.send(lk, StatusPoll(), "状态轮询 1a/06")
 			c.setMu.Unlock()
-		case <-auto.C:
+		case <-reapplyC:
+			c.reapply(lk)
+		case now := <-keys.C:
+			if now.Before(nextAuto) {
+				c.pollButtons(lk)
+				continue
+			}
+			nextAuto = nextAuto.Add(autoInterval)
+			if !nextAuto.After(now) {
+				nextAuto = now.Add(autoInterval)
+			}
 			c.autoStep(lk)
 		}
 	}
-}
-
-func (c *Controller) currentSetFrame() Frame {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lastSet[0] == 0 {
-		return Frame{}
-	}
-	return c.lastSet
 }
 
 const (
@@ -631,11 +654,11 @@ func (a *autoGear) nextWithCurve(cur, pct int, r thermalReading, now time.Time, 
 // autoStep 在「自动」模式下采样，必要时换档并下发。
 func (c *Controller) autoStep(lk link) {
 	c.mu.Lock()
-	if c.lk != lk || !c.settings.FanAI {
+	if c.lk != lk {
 		c.mu.Unlock()
 		return
 	}
-	useTemperature := c.curve.Enabled && !c.sim
+	useTemperature := c.settings.FanAI && c.curve.Enabled && !c.sim
 	c.mu.Unlock()
 	var r thermalReading
 	if useTemperature {
@@ -647,6 +670,9 @@ func (c *Controller) autoStep(lk link) {
 func (c *Controller) applyReading(lk link, r thermalReading) {
 	c.setMu.Lock()
 	defer c.setMu.Unlock()
+	if !c.syncDeviceLocked(lk) {
+		return
+	}
 	c.mu.Lock()
 	if c.lk != lk || !c.settings.FanAI {
 		c.mu.Unlock()
@@ -667,58 +693,105 @@ func (c *Controller) applyReading(lk link, r thermalReading) {
 	} else if source == "" {
 		source = fmt.Sprintf("负载 %d%%（%d 拍均值）", pct, len(c.auto.history))
 	}
-	pending := c.settings
-	pending.Speed = want
-	f := c.buildFrame(pending)
+	cur, curve := c.settings.Speed, c.curve
 	c.mu.Unlock()
 
-	// 写失败时保留上次成功的档位。即使关闭了周期重发，高温仍能在下一拍重试。
-	if err := c.send(lk, f, fmt.Sprintf("自动 %s → 档位 %d", source, want)); err != nil {
+	// 计算到写入之间也可能按键，发出设置前最后读一次。
+	if !c.syncDeviceLocked(lk) {
+		return
+	}
+	c.mu.Lock()
+	if c.lk != lk || !c.settings.FanAI || c.settings.Speed != cur || c.curve != curve {
+		c.mu.Unlock()
+		return
+	}
+	f := c.baseFrame
+	f[5+offFanMode] = c.cfg.FanModeFixed
+	f[5+offSpeed] = byte(c.cfg.Speeds[want])
+	c.mu.Unlock()
+	if err := c.writeConfig(lk, f, fmt.Sprintf("自动 %s → 档位 %d", source, want)); err != nil {
 		return
 	}
 	c.mu.Lock()
 	if c.lk == lk {
 		c.settings.Speed = want
-		c.lastSet = f
-		c.lastErr = ""
 	}
 	c.mu.Unlock()
 }
 
-// Apply 下发当前设置。
 func (c *Controller) Apply(p Settings) error {
+	return c.editSettings(func(s *Settings) { *s = p })
+}
+
+// GUI 提交操作而非旧快照，排队的灯光操作不能把手动意图改回自动。
+func (c *Controller) editSettings(edit func(*Settings)) error {
 	c.setMu.Lock()
 	defer c.setMu.Unlock()
 	c.mu.Lock()
 	lk := c.lk
-	if c.settings.FanAI && p.FanAI {
-		p.Speed = c.settings.Speed
-	}
+	prev := c.settings
 	c.mu.Unlock()
 	if lk == nil {
-		return fmt.Errorf("未连接设备")
+		return errLinkClosed
 	}
-
-	f := c.buildFrame(p)
-
+	p := prev
+	p.Colors = slices.Clone(p.Colors)
+	edit(&p)
+	if settingsEqual(prev, p) {
+		return nil
+	}
+	mode := p.LightMode != prev.LightMode
+	brightness := p.Brightness != prev.Brightness
+	color := p.ColorSel != prev.ColorSel || !slices.Equal(p.Colors, prev.Colors)
+	light := mode || brightness || color
+	// 按键后立即点自动时，先把尚未轮询到的实体档位作为新的基线。
+	if (light || !prev.FanAI && p.FanAI) && !c.syncDeviceLocked(lk) {
+		return fmt.Errorf("未确认设备档位，未更改设置")
+	}
 	c.mu.Lock()
+	if c.lk != lk {
+		c.mu.Unlock()
+		return errLinkClosed
+	}
+	if light {
+		p.FanAI, p.Speed = c.settings.FanAI, c.settings.Speed
+		if !mode {
+			p.LightMode = c.settings.LightMode
+		}
+		if !brightness {
+			p.Brightness = c.settings.Brightness
+		}
+		if !color {
+			p.Colors, p.ColorSel = c.settings.Colors, c.settings.ColorSel
+		}
+	}
+	if p.FanAI {
+		p.Speed = c.settings.Speed
+	} else if c.settings.FanAI {
+		// 用户已明确要求停止自动调速。即使新档位的回显丢失，也保留
+		// 手动模式，实际档位在收到回显或重连读回后更新。
+		c.settings.FanAI = false
+		c.resetFanPolicyLocked()
+		c.lastSet = Frame{}
+		_ = c.persistLocked()
+	}
+	write := light || p.Speed != c.settings.Speed
+	c.mu.Unlock()
+	if write {
+		if err := c.writeConfig(lk, c.buildFrame(p), "设置 06/0f"); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lk != lk {
+		return errLinkClosed
+	}
 	if c.settings.FanAI != p.FanAI || c.settings.Speed != p.Speed {
-		c.auto = autoGear{}
+		c.resetFanPolicyLocked()
 	}
 	c.settings = p
-	c.lastSet = f
-	c.restored = true
-	save := c.statePath != "" && !settingsEqual(p, c.lastSaved)
-	if save {
-		c.lastSaved = p
-	}
-	path := c.statePath
-	c.mu.Unlock()
-
-	if save {
-		_ = SaveSettings(path, p)
-	}
-	return c.send(lk, f, "设置 06/0f")
+	return c.persistLocked()
 }
 
 func (c *Controller) buildFrame(p Settings) Frame {
@@ -748,6 +821,8 @@ func (c *Controller) buildFrame(p Settings) Frame {
 
 // SendRaw 发一帧原始十六进制（调试用）。
 func (c *Controller) SendRaw(s string) error {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
 	c.mu.Lock()
 	lk := c.lk
 	c.mu.Unlock()

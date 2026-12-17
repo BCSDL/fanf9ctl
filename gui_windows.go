@@ -664,11 +664,9 @@ func (g *guiApp) setBrightFromX(x int32) {
 	}
 }
 
-// update 改一份设置副本并下发。
+// 等待上一次操作完成后再合并修改，使用最新的设备档位和控制模式。
 func (g *guiApp) update(mut func(*Settings)) {
-	s := g.ctl.Snapshot().Settings
-	mut(&s)
-	go func() { _ = g.ctl.Apply(s) }()
+	go func() { _ = g.ctl.editSettings(mut) }()
 }
 
 // ---------- 系统托盘 ----------
