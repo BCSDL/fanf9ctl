@@ -653,6 +653,8 @@ func (a *autoGear) nextWithCurve(cur, pct int, r thermalReading, now time.Time, 
 
 // autoStep 在「自动」模式下采样，必要时换档并下发。
 func (c *Controller) autoStep(lk link) {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
 	c.mu.Lock()
 	if c.lk != lk {
 		c.mu.Unlock()
@@ -664,12 +666,10 @@ func (c *Controller) autoStep(lk link) {
 	if useTemperature {
 		r.CPU, r.GPU = afterburnerTemperatures()
 	}
-	c.applyReading(lk, r)
+	c.applyReadingLocked(lk, r)
 }
 
-func (c *Controller) applyReading(lk link, r thermalReading) {
-	c.setMu.Lock()
-	defer c.setMu.Unlock()
+func (c *Controller) applyReadingLocked(lk link, r thermalReading) {
 	if !c.syncDeviceLocked(lk) {
 		return
 	}
@@ -744,8 +744,14 @@ func (c *Controller) editSettings(edit func(*Settings)) error {
 	brightness := p.Brightness != prev.Brightness
 	color := p.ColorSel != prev.ColorSel || !slices.Equal(p.Colors, prev.Colors)
 	light := mode || brightness || color
-	// 按键后立即点自动时，先把尚未轮询到的实体档位作为新的基线。
-	if (light || !prev.FanAI && p.FanAI) && !c.syncDeviceLocked(lk) {
+	if !light && !prev.FanAI && p.FanAI {
+		read := afterburnerTemperatures
+		if c.sim {
+			read = nil
+		}
+		return c.resumeAutoLocked(lk, read)
+	}
+	if light && !c.syncDeviceLocked(lk) {
 		return fmt.Errorf("未确认设备档位，未更改设置")
 	}
 	c.mu.Lock()
