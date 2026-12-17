@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+func (c *Controller) applyReading(lk link, r thermalReading) {
+	c.setMu.Lock()
+	defer c.setMu.Unlock()
+	c.applyReadingLocked(lk, r)
+}
+
 func TestEmergencyRetryWithoutReapply(t *testing.T) {
 	c, lk := newButtonTestController(t, 0)
 	lk.failNextSet = true

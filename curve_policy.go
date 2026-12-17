@@ -44,6 +44,20 @@ func heldSince(start *time.Time, now time.Time, active bool, seconds int) bool {
 	return now.Sub(*start) >= time.Duration(seconds)*time.Second
 }
 
+// 只在用户从手动切回自动时调用。以基础档和新样本重新定位温区，
+// 避免沿用手动档的降档回差。v 是值副本，下一拍仍按原曲线计时。
+func (p *curvePolicy) resumeGear(cur, cpu, gpu, load int, now time.Time, v FanCurve) int {
+	*p = curvePolicy{}
+	if !v.Enabled || (cpu == 0 && gpu == 0) {
+		return cur
+	}
+	for i := range v.Bands {
+		v.Bands[i].RiseSec = 0
+	}
+	v.EmergencySec = 0
+	return p.nextCurve(0, cpu, gpu, load, now, v)
+}
+
 func (p *curvePolicy) nextCurve(cur, cpu, gpu, load int, now time.Time, v FanCurve) int {
 	cur = clamp(cur, 0, 3)
 	dt := now.Sub(p.last).Seconds()

@@ -154,6 +154,51 @@ func TestButtonJustBeforeExplicitResume(t *testing.T) {
 	}
 }
 
+func TestImmediateResumeWithTemperature(t *testing.T) {
+	for _, tc := range []struct{ initial, cpu, gpu, target, writes int }{
+		{3, 52, 42, 0, 1},
+		{0, 70, 66, 2, 1},
+		{2, 80, 40, 2, 0},
+		{3, 0, 0, 3, 0},
+	} {
+		c, lk := newButtonTestController(t, byte(tc.initial))
+		c.settings.FanAI = false
+		c.setMu.Lock()
+		err := c.resumeAutoLocked(lk, func() (int, int) { return tc.cpu, tc.gpu })
+		c.setMu.Unlock()
+		if err != nil || !c.settings.FanAI || c.settings.Speed != tc.target ||
+			int(lk.speed) != tc.target || lk.writes != tc.writes {
+			t.Fatalf("resume %+v: err=%v, settings=%+v, writes=%d", tc, err, c.settings, lk.writes)
+		}
+	}
+}
+
+func TestResumeYieldsToLaterButton(t *testing.T) {
+	c, lk := newButtonTestController(t, 3)
+	c.settings.FanAI = false
+	c.setMu.Lock()
+	err := c.resumeAutoLocked(lk, func() (int, int) {
+		lk.pressGear(1)
+		return 52, 42
+	})
+	c.setMu.Unlock()
+	if err == nil || c.settings.FanAI || c.settings.Speed != 1 || lk.writes != 0 {
+		t.Fatal("a newer physical button press should win")
+	}
+}
+
+func TestResumeWriteFailure(t *testing.T) {
+	c, lk := newButtonTestController(t, 3)
+	c.settings.FanAI = false
+	lk.failNextSet = true
+	c.setMu.Lock()
+	err := c.resumeAutoLocked(lk, func() (int, int) { return 52, 42 })
+	c.setMu.Unlock()
+	if err == nil || c.settings.FanAI || c.settings.Speed != 3 || lk.speed != 3 {
+		t.Fatal("resume committed an unconfirmed gear")
+	}
+}
+
 func TestButtonReconnectAfterUnconfirmedSet(t *testing.T) {
 	for _, applied := range []bool{false, true} {
 		c, old := newButtonTestController(t, 1)
