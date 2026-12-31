@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -118,8 +121,9 @@ type Controller struct {
 	wantConnected bool
 	connecting    bool
 	match         string
-	quiet         bool // 自动重试期间不刷日志
-	sendFails     int  // 连续写失败次数，够了就判定链路已断
+	lastGood      string // 上次握手成功的设备地址，重连时优先尝试
+	quiet         bool   // 自动重试期间不刷日志
+	sendFails     int    // 连续写失败次数，够了就判定链路已断
 }
 
 // NewController 创建控制器。
@@ -240,57 +244,84 @@ func (c *Controller) Connect(match string) error {
 		return err
 	}
 
-	// 优先名字匹配，其次地址匹配，最后退化为第一个
-	var picked *DeviceInfo
-	want := strings.ToLower(strings.TrimSpace(match))
-	if want == "" {
-		want = strings.ToLower(c.cfg.DeviceName)
-	}
-	for i := range devs {
-		d := &devs[i]
-		if want != "" && (strings.EqualFold(d.Name, want) || strings.EqualFold(shortAddr(d.Address), want) ||
-			strings.EqualFold(d.Address, want) || strings.Contains(strings.ToLower(d.Name), want)) {
-			picked = d
-			break
-		}
-	}
-	if picked == nil && len(devs) == 1 {
-		picked = &devs[0]
-	}
-	if picked == nil {
+	// 同名设备可能不止一个：系统里残留的旧配对、或换新过的另一台，都会各留
+	// 一条 BLE 接口。只取第一条的话，旧设备即使已经离线，它的接口也往往能
+	// 打开（读到的是 GATT 缓存），真正写帧时才超时，于是永远轮不到后面那台
+	// 能用的。这里把所有匹配的设备按优先级排好，逐个试到握手成功为止。
+	cands := matchDevices(devs, match, c.cfg.DeviceName)
+	if len(cands) == 0 {
 		err := fmt.Errorf("没找到匹配 %q 的设备（共发现 %d 个接口）", match, len(devs))
 		c.fail(err.Error())
 		return err
 	}
-
-	// 打开"服务节点"接口（见 ble_windows.go 里 ServicePaths 的说明）。
-	// 只开总接口的话，枚举能成但读写全是 ERROR_INVALID_FUNCTION。
-	paths, perr := ServicePaths(picked.Address, picked.Path)
-	if perr != nil || len(paths) == 0 {
-		c.addLog("ERR", "", "枚举服务节点失败，退回总接口: "+errString(perr))
-		paths = []string{picked.Path}
+	c.mu.Lock()
+	lastGood := c.lastGood
+	c.mu.Unlock()
+	if lastGood != "" {
+		for i := range cands {
+			if strings.EqualFold(cands[i].Address, lastGood) {
+				cands[0], cands[i] = cands[i], cands[0]
+				break
+			}
+		}
 	}
 
-	var conn *BLEConn
-	var lastErr error
-	for _, path := range paths {
-		c.addLog("SYS", picked.Name, "打开 "+path)
-		opened, err := Open(path, c.cfg.WriteCharUUID, c.cfg.NotifyCharUUID, c.cfg.WriteWithoutResponse)
-		if err == nil {
-			if opened.Address == "" {
-				opened.Address = picked.Address
+	var (
+		conn    *BLEConn
+		picked  *DeviceInfo
+		lastErr error
+	)
+	for ci := range cands {
+		dev := &cands[ci]
+
+		// 打开"服务节点"接口（见 ble_windows.go 里 ServicePaths 的说明）。
+		// 只开总接口的话，枚举能成但读写全是 ERROR_INVALID_FUNCTION。
+		paths, perr := ServicePaths(dev.Address, dev.Path)
+		if perr != nil || len(paths) == 0 {
+			c.addLog("ERR", dev.Name, "枚举服务节点失败，退回总接口: "+errString(perr))
+			paths = []string{dev.Path}
+		}
+
+		for _, path := range paths {
+			c.addLog("SYS", dev.Name, "打开 "+path)
+			opened, err := Open(path, c.cfg.WriteCharUUID, c.cfg.NotifyCharUUID, c.cfg.WriteWithoutResponse)
+			if err != nil {
+				lastErr = err
+				c.addLog("ERR", "", "该接口不可用: "+err.Error())
+				continue
 			}
+			if opened.Address == "" {
+				opened.Address = dev.Address
+			}
+			// 能打开不代表设备在线：Windows 会从缓存里返回离线的 GATT 树，
+			// 直到第一次写入才报 ERROR_SEM_TIMEOUT(121)。用握手帧验证，
+			// 失败就关掉这个接口，试下一个同名设备。
+			// 这里不走 c.send：连接还没成立，不能让候选设备的失败把界面
+			// 提前标成「连接失败 · 重试中」，也不该累计 sendFails。
+			f := InfoQuery()
+			if err := opened.Write(f[:]); err != nil {
+				lastErr = err
+				_ = opened.Close()
+				c.addLog("ERR", f.Hex(), "握手 03/22 失败（"+dev.Name+" "+dev.Address+"）: "+err.Error())
+				continue
+			}
+			c.addLog("TX", f.Hex(), "握手 03/22")
 			conn = opened
+			picked = dev
 			break
 		}
-		lastErr = err
-		c.addLog("ERR", "", "该接口不可用: "+err.Error())
+		if conn != nil {
+			break
+		}
+		if ci+1 < len(cands) {
+			c.addLog("SYS", dev.Name, "该设备不可用，尝试下一个同名设备")
+		}
 	}
 	if conn == nil {
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用的 GATT 接口")
 		}
-		c.fail("打开 GATT 失败: " + lastErr.Error())
+		c.fail("连接失败: " + lastErr.Error())
 		return lastErr
 	}
 
@@ -299,14 +330,19 @@ func (c *Controller) Connect(match string) error {
 	c.status = "已连接"
 	c.lastErr = "" // 连上了就把之前的失败提示清掉
 	c.sendFails = 0
-	c.addLog("SYS", conn.Address, fmt.Sprintf("写=%s 通知=%s", conn.WriteUUID(), conn.NotifyUUID()))
+	c.lastGood = conn.Address
+	statePath := c.statePath
+	c.addLog("SYS", conn.Address, fmt.Sprintf("已连接 %s 写=%s 通知=%s", picked.Name, conn.WriteUUID(), conn.NotifyUUID()))
 	c.mu.Unlock()
+	if statePath != "" {
+		// 记住这台能用的设备：下次启动/重连先试它，不必再等离线旧配对超时。
+		_ = os.WriteFile(lastDevicePath(statePath), []byte(conn.Address+"\n"), 0o644)
+	}
 
 	go c.readLoop(conn)
 	go c.loop(conn)
 
-	// 握手 + 读一次灯光配置
-	c.send(conn, InfoQuery(), "握手 03/22")
+	// 握手（InfoQuery）已在上面验证设备时发过，这里接着读一次灯光配置
 	time.Sleep(150 * time.Millisecond)
 	c.send(conn, LightRead(), "读取灯光配置 05/0f")
 	time.Sleep(150 * time.Millisecond)
@@ -333,6 +369,48 @@ func (c *Controller) Connect(match string) error {
 }
 
 func shortAddr(a string) string { return strings.ReplaceAll(a, ":", "") }
+
+// matchDevices 返回所有匹配的设备，按匹配强度排序：地址 > 名称完全相等 >
+// 名称子串。与旧行为一致：系统里只有一个接口且没有匹配时，就用它。
+// 多个同名设备会全部返回，由调用方逐个尝试，而不是只看第一个。
+func matchDevices(devs []DeviceInfo, match, cfgName string) []DeviceInfo {
+	want := strings.ToLower(strings.TrimSpace(match))
+	if want == "" {
+		want = strings.ToLower(strings.TrimSpace(cfgName))
+	}
+
+	type ranked struct {
+		dev  DeviceInfo
+		rank int
+	}
+	var found []ranked
+	for _, d := range devs {
+		rank := -1
+		switch {
+		case want != "" && (strings.EqualFold(shortAddr(d.Address), want) || strings.EqualFold(d.Address, want)):
+			rank = 0
+		case want != "" && strings.EqualFold(d.Name, want):
+			rank = 1
+		case want != "" && strings.Contains(strings.ToLower(d.Name), want):
+			rank = 2
+		}
+		if rank >= 0 {
+			found = append(found, ranked{d, rank})
+		}
+	}
+	if len(found) == 0 {
+		if len(devs) == 1 {
+			return append([]DeviceInfo(nil), devs...)
+		}
+		return nil
+	}
+	sort.SliceStable(found, func(i, j int) bool { return found[i].rank < found[j].rank })
+	out := make([]DeviceInfo, len(found))
+	for i := range found {
+		out[i] = found[i].dev
+	}
+	return out
+}
 
 func (c *Controller) fail(msg string) {
 	c.mu.Lock()
@@ -722,10 +800,27 @@ func parseHexColor(s string) (byte, byte, byte) {
 	return v[0], v[1], v[2]
 }
 
+// lastDevicePath 返回"上次握手成功的设备地址"的记录文件路径，与状态文件同目录。
+func lastDevicePath(statePath string) string {
+	return filepath.Join(filepath.Dir(statePath), "last-device.txt")
+}
+
 // SetStatePath 指定设置持久化文件的位置（空字符串表示不保存）。
 func (c *Controller) SetStatePath(p string) {
 	c.mu.Lock()
 	c.statePath = p
 	c.lastSaved = c.settings
 	c.mu.Unlock()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(lastDevicePath(p))
+	if err != nil {
+		return
+	}
+	if addr := strings.TrimSpace(string(raw)); addr != "" {
+		c.mu.Lock()
+		c.lastGood = addr
+		c.mu.Unlock()
+	}
 }
